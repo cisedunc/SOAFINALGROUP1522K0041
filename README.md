@@ -17,6 +17,12 @@ The requirements come from the real lunch-ordering process at a company canteen:
 vendors with a daily menu entered by hand, one serving per order, payment in the app, notes only (no changes),
 trays in a shared canteen. Company, vendor and app names are deliberately left out.
 
+| | |
+|---|---|
+| **Slides** | [docs/slides/BepTrua-SOA-Final-Slides.pdf](docs/slides/BepTrua-SOA-Final-Slides.pdf) |
+| **Demo video** | *coming soon* |
+| **API docs** | [docs/openapi.yaml](docs/openapi.yaml) (Swagger UI at http://localhost:8080/api/docs when running) |
+
 ## Problem → what the system does
 
 | As-is (observed) | Consequence | This system |
