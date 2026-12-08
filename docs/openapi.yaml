@@ -1,0 +1,414 @@
+openapi: 3.0.3
+info:
+  title: Bếp Trưa – Smart Canteen API
+  version: 1.0.0
+  description: |
+    Lunch ordering from the restaurant, integrated with recipe-based ingredient inventory.
+    Every call goes through the API gateway (`/api/...`). Log in with `POST /api/auth/login`, then send
+    `Authorization: Bearer <accessToken>`.
+
+    Roles: **EMPLOYEE** (orders lunch), **KITCHEN** (kitchen board and counter), **MANAGER** (menu, recipes,
+    stock, purchase orders, reports, wallets; can also use the kitchen board).
+
+    Errors always have the shape `{ status, code, message, details?, path, requestId, timestamp }`.
+servers:
+  - url: /api
+tags:
+  - name: Auth
+  - name: Employee
+  - name: Kitchen
+  - name: Manager – menu
+  - name: Manager – stock
+  - name: Manager – orders, wallets, reports
+security:
+  - bearer: []
+
+paths:
+  /auth/login:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Log in (JWT, 8 hours)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [username, password], properties: { username: { type: string, example: an }, password: { type: string, example: '123456' } } }
+      responses:
+        '200': { description: 'Logged in', content: { application/json: { schema: { type: object, properties: { accessToken: { type: string }, tokenType: { type: string }, expiresIn: { type: string }, user: { $ref: '#/components/schemas/User' } } } } } }
+        '401': { $ref: '#/components/responses/Error' }
+  /users/me:
+    get:
+      tags: [Auth]
+      summary: My profile and wallet balance
+      responses:
+        '200': { description: 'Profile', content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+  /wallet/me/entries:
+    get:
+      tags: [Employee]
+      summary: My wallet history (top-ups, payments, refunds)
+      responses:
+        '200': { description: 'Entries', content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/WalletEntry' } } } } } } }
+
+  /menu/today:
+    get:
+      tags: [Employee]
+      summary: Today's menu with the portions the stock can still make
+      description: portionsAvailable = min over the recipe of floor(available ingredient / quantity per portion).
+      responses:
+        '200':
+          description: Menu
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  date: { type: string, format: date }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        dishId: { type: integer }
+                        name: { type: string }
+                        description: { type: string }
+                        price: { type: integer, example: 35000 }
+                        saleFrom: { type: string, example: '08:00' }
+                        saleUntil: { type: string, example: '20:00' }
+                        orderingOpen: { type: boolean }
+                        portionsAvailable: { type: integer, example: 5 }
+  /orders:
+    post:
+      tags: [Employee]
+      summary: Order and pay from the wallet (saga)
+      description: |
+        1. menu-service prices the order and lists the ingredients (recipe × quantity).
+        2. inventory-service reserves every ingredient or none (409 INSUFFICIENT_STOCK).
+        3. account-service charges the wallet (422 INSUFFICIENT_BALANCE → the reservation is released).
+        4. The order becomes PAID, the kitchen gets a ticket, the employee gets an email with the pickup code.
+        The same Idempotency-Key returns the same order (200, replayed) and never charges twice.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  maxItems: 5
+                  items: { type: object, required: [dishId, quantity], properties: { dishId: { type: integer, example: 1 }, quantity: { type: integer, minimum: 1, maximum: 5, example: 1 } } }
+                note: { type: string, maxLength: 150, example: 'Thêm cơm, ít cay' }
+      responses:
+        '201': { description: 'Paid', content: { application/json: { schema: { type: object, properties: { order: { $ref: '#/components/schemas/Order' } } } } } }
+        '200': { description: 'Same Idempotency-Key again (replayed)' }
+        '202': { description: 'Payment being confirmed (a service was slow; the sweeper finishes it)' }
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { description: 'INSUFFICIENT_STOCK – details.shortages lists the missing ingredients', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: 'INSUFFICIENT_BALANCE, DISH_NOT_ON_MENU, ORDERING_CLOSED, DUPLICATE_DISH', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /orders/me:
+    get:
+      tags: [Employee]
+      summary: My orders (newest first)
+      responses:
+        '200': { description: 'Orders', content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/Order' } } } } } } }
+  /orders/{id}:
+    get:
+      tags: [Employee]
+      summary: One of my orders
+      parameters: [{ $ref: '#/components/parameters/OrderId' }]
+      responses:
+        '200': { description: 'Order', content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /kitchen/tickets:
+    get:
+      tags: [Kitchen]
+      summary: Today's kitchen tickets
+      responses:
+        '200': { description: 'Tickets', content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/Ticket' } } } } } } }
+  /kitchen/tickets/{orderId}/start:
+    post:
+      tags: [Kitchen]
+      summary: QUEUED → PREPARING (after this the order can no longer be cancelled)
+      parameters: [{ $ref: '#/components/parameters/OrderIdPath' }]
+      responses:
+        '200': { description: 'Ticket', content: { application/json: { schema: { $ref: '#/components/schemas/Ticket' } } } }
+        '409': { description: 'TICKET_ALREADY_MOVED (pressed twice, or cancelled meanwhile)' }
+  /kitchen/tickets/{orderId}/ready:
+    post:
+      tags: [Kitchen]
+      summary: PREPARING → READY (the employee gets a "ready" email)
+      parameters: [{ $ref: '#/components/parameters/OrderIdPath' }]
+      responses:
+        '200': { description: 'Ticket', content: { application/json: { schema: { $ref: '#/components/schemas/Ticket' } } } }
+        '409': { description: 'TICKET_ALREADY_MOVED' }
+  /kitchen/serve:
+    post:
+      tags: [Kitchen]
+      summary: Hand over the tray by pickup code; the ingredients leave the stock (FEFO)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [pickupCode], properties: { pickupCode: { type: string, minLength: 6, maxLength: 6, example: NGPSNV } } } } }
+      responses:
+        '200': { description: 'SERVED', content: { application/json: { schema: { $ref: '#/components/schemas/Ticket' } } } }
+        '202': { description: 'Served; the stock update is being completed by the sweeper' }
+        '404': { description: 'PICKUP_CODE_NOT_FOUND' }
+        '409': { description: 'NOT_READY, ALREADY_SERVED, STOCK_SHORTAGE' }
+  /staff/orders/{id}/cancel:
+    post:
+      tags: [Kitchen]
+      summary: Cancel a paid order the kitchen has not started (KITCHEN or MANAGER) – refund + stock back + email
+      parameters: [{ $ref: '#/components/parameters/OrderId' }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [reason], properties: { reason: { type: string, minLength: 3, maxLength: 200, example: 'Hết sườn nướng' } } } } }
+      responses:
+        '200': { description: 'CANCELLED', content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        '409': { description: 'ORDER_NOT_CANCELLABLE, KITCHEN_ALREADY_STARTED' }
+
+  /manager/dishes:
+    get:
+      tags: [Manager – menu]
+      summary: Dishes with recipes and portions the stock can make
+      responses: { '200': { description: 'Dishes' } }
+    post:
+      tags: [Manager – menu]
+      summary: New dish with its recipe
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/DishInput' } } } }
+      responses:
+        '201': { description: 'Created' }
+        '409': { description: 'DISH_EXISTS' }
+        '422': { description: 'UNKNOWN_INGREDIENT, DUPLICATE_INGREDIENT' }
+  /manager/dishes/{id}:
+    put:
+      tags: [Manager – menu]
+      summary: Change a dish, its price or its recipe
+      parameters: [{ name: id, in: path, required: true, schema: { type: integer } }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/DishInput' } } } }
+      responses: { '200': { description: 'Saved' }, '404': { description: 'DISH_NOT_FOUND' } }
+  /manager/menus/{date}:
+    get:
+      tags: [Manager – menu]
+      summary: The menu of a day
+      parameters: [{ name: date, in: path, required: true, schema: { type: string, format: date } }]
+      responses: { '200': { description: 'Menu' } }
+    put:
+      tags: [Manager – menu]
+      summary: Set the menu of a day (today or later) with sale windows
+      parameters: [{ name: date, in: path, required: true, schema: { type: string, format: date } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, properties: { items: { type: array, items: { type: object, required: [dishId], properties: { dishId: { type: integer }, saleFrom: { type: string, example: '08:00' }, saleUntil: { type: string, example: '13:30' } } } } } }
+      responses: { '200': { description: 'Saved' }, '422': { description: 'DATE_IN_PAST, INVALID_SALE_WINDOW' } }
+
+  /manager/inventory/ingredients:
+    get:
+      tags: [Manager – stock]
+      summary: Stock per ingredient – on hand (unexpired lots), reserved, available, reorder point, next expiry, open PO
+      responses: { '200': { description: 'Ingredients', content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/Ingredient' } } } } } } } }
+  /manager/inventory/ingredients/{id}/lots:
+    get:
+      tags: [Manager – stock]
+      summary: Lots of one ingredient, in FEFO order
+      parameters: [{ name: id, in: path, required: true, schema: { type: integer } }]
+      responses: { '200': { description: 'Lots', content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/Lot' } } } } } } } }
+  /manager/inventory/receipts:
+    post:
+      tags: [Manager – stock]
+      summary: Goods received – a new lot (closes the purchase order if given)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ingredientId, quantity, unitCost]
+              properties:
+                ingredientId: { type: integer, example: 3 }
+                quantity: { type: number, example: 8000 }
+                unitCost: { type: number, example: 92, description: VND per g / ml / piece }
+                expiryDate: { type: string, format: date, description: Default today + shelf life }
+                purchaseOrderId: { type: integer }
+      responses:
+        '201': { description: 'Lot', content: { application/json: { schema: { $ref: '#/components/schemas/Lot' } } } }
+        '409': { description: 'PURCHASE_ORDER_NOT_OPEN' }
+        '422': { description: 'EXPIRY_IN_PAST' }
+  /manager/inventory/lots/{id}/waste:
+    post:
+      tags: [Manager – stock]
+      summary: Write off spoiled goods from a lot (response says if paid orders are now short)
+      parameters: [{ name: id, in: path, required: true, schema: { type: integer } }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [quantity, reason], properties: { quantity: { type: number, example: 200 }, reason: { type: string, example: 'Rau dập, úng' } } } } }
+      responses: { '200': { description: 'Lot + shortfall' }, '422': { description: 'NOT_ENOUGH_IN_LOT' } }
+  /manager/inventory/movements:
+    get:
+      tags: [Manager – stock]
+      summary: Stock ledger (RECEIPT, CONSUME, WASTE)
+      parameters:
+        - { name: type, in: query, schema: { type: string, enum: [RECEIPT, CONSUME, WASTE] } }
+        - { name: limit, in: query, schema: { type: integer, maximum: 200 } }
+      responses: { '200': { description: 'Movements' } }
+  /manager/inventory/purchase-orders:
+    get:
+      tags: [Manager – stock]
+      summary: Purchase orders emailed to suppliers when stock ran low
+      responses: { '200': { description: 'Purchase orders' } }
+  /manager/inventory/purchase-orders/{id}/cancel:
+    post:
+      tags: [Manager – stock]
+      summary: Cancel an open purchase order
+      parameters: [{ name: id, in: path, required: true, schema: { type: integer } }]
+      responses: { '200': { description: 'Cancelled' }, '409': { description: 'PURCHASE_ORDER_NOT_OPEN' } }
+  /manager/inventory/ingredients/{id}:
+    patch:
+      tags: [Manager – stock]
+      summary: Change the shelf-life group of an ingredient (SAME_DAY, SHORT or LONG)
+      parameters: [{ name: id, in: path, required: true, schema: { type: integer } }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [shelfGroup], properties: { shelfGroup: { type: string, enum: [SAME_DAY, SHORT, LONG] } } } } }
+      responses: { '200': { description: 'Ingredient' }, '400': { description: 'VALIDATION_ERROR' }, '404': { description: 'INGREDIENT_NOT_FOUND' } }
+  /manager/inventory/expiring:
+    get:
+      tags: [Manager – stock]
+      summary: What needs attention today – lots about to expire (SHORT within 1 day, LONG within 7) and same-day goods left to close
+      responses: { '200': { description: '{ nearExpiry: [lot], sameDay: [{ ingredientName, onHand, reserved, quantity, value }] }' } }
+  /manager/inventory/close-day:
+    post:
+      tags: [Manager – stock]
+      summary: End of day – write off what is left of the SAME_DAY goods (keeping what unserved paid orders need), as waste
+      responses: { '200': { description: '{ items, totalValue }' } }
+  /manager/inventory/jobs/run:
+    post:
+      tags: [Manager – stock]
+      summary: Run the stock job now – daily expiry check (write off expired lots, near-expiry alerts) and low-stock purchase orders
+      description: Scheduled, low stock is checked every minute and the expiry part once per business day; a manual run forces both.
+      responses: { '200': { description: '{ expiredLotsWrittenOff, purchaseOrdersSent, nearExpiryAlerts, dailyCheck }' } }
+
+  /manager/orders:
+    get:
+      tags: [Manager – orders, wallets, reports]
+      summary: All orders of a day
+      parameters: [{ name: date, in: query, schema: { type: string, format: date } }]
+      responses: { '200': { description: 'Orders' } }
+  /manager/employees:
+    get:
+      tags: [Manager – orders, wallets, reports]
+      summary: Employees and wallet balances
+      responses: { '200': { description: 'Employees' } }
+  /manager/wallets/{userId}/topups:
+    post:
+      tags: [Manager – orders, wallets, reports]
+      summary: Cash top-up at the counter (once per Idempotency-Key)
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: integer } }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [amount], properties: { amount: { type: integer, minimum: 10000, maximum: 5000000, example: 100000 }, note: { type: string } } } } }
+      responses: { '201': { description: 'Entry', content: { application/json: { schema: { $ref: '#/components/schemas/WalletEntry' } } } }, '200': { description: 'Replayed' } }
+  /manager/reports/daily:
+    get:
+      tags: [Manager – orders, wallets, reports]
+      summary: Revenue, real food cost and margin per dish, waste, receipts, low stock
+      parameters: [{ name: date, in: query, schema: { type: string, format: date } }]
+      responses: { '200': { description: 'Report' } }
+
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    IdempotencyKey: { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid }, description: A new UUID per order / top-up. Repeating it never charges twice. }
+    OrderId: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    OrderIdPath: { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+  responses:
+    Error: { description: 'Error', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  schemas:
+    Error:
+      type: object
+      properties: { status: { type: integer }, code: { type: string }, message: { type: string }, details: {}, path: { type: string }, requestId: { type: string }, timestamp: { type: string } }
+    User:
+      type: object
+      properties:
+        id: { type: integer }
+        username: { type: string }
+        role: { type: string, enum: [EMPLOYEE, KITCHEN, MANAGER] }
+        employeeCode: { type: string, nullable: true }
+        fullName: { type: string }
+        department: { type: string, nullable: true }
+        email: { type: string }
+        balance: { type: integer }
+    WalletEntry:
+      type: object
+      properties: { id: { type: integer }, transactionId: { type: string }, type: { type: string, enum: [TOPUP, PAYMENT, REFUND] }, amount: { type: integer }, balanceAfter: { type: integer }, description: { type: string }, createdAt: { type: string } }
+    Order:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        employeeName: { type: string }
+        businessDate: { type: string, format: date }
+        items: { type: array, items: { type: object, properties: { dishId: { type: integer }, dishName: { type: string }, unitPrice: { type: integer }, quantity: { type: integer } } } }
+        total: { type: integer }
+        note: { type: string }
+        pickupCode: { type: string, nullable: true, example: NGPSNV }
+        status: { type: string, enum: [PENDING, PAID, PREPARING, READY, SERVED, CANCELLED, FAILED] }
+        failureCode: { type: string, nullable: true }
+        cancelReason: { type: string, nullable: true }
+        createdAt: { type: string }
+        paidAt: { type: string, nullable: true }
+        readyAt: { type: string, nullable: true }
+        servedAt: { type: string, nullable: true }
+    Ticket:
+      type: object
+      properties:
+        orderId: { type: string, format: uuid }
+        pickupCode: { type: string }
+        employeeName: { type: string }
+        items: { type: array, items: { type: object } }
+        note: { type: string }
+        status: { type: string, enum: [QUEUED, PREPARING, READY, SERVING, SERVED, CANCELLED] }
+    DishInput:
+      type: object
+      required: [name, price, recipe]
+      properties:
+        name: { type: string, example: 'Cơm cá kho' }
+        description: { type: string }
+        price: { type: integer, example: 35000 }
+        active: { type: boolean }
+        recipe: { type: array, items: { type: object, required: [ingredientId, quantity], properties: { ingredientId: { type: integer }, quantity: { type: number } } } }
+    Ingredient:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        unit: { type: string, enum: [g, ml, piece] }
+        onHand: { type: number }
+        reserved: { type: number }
+        available: { type: number }
+        reorderPoint: { type: number }
+        reorderQty: { type: number }
+        shelfLifeDays: { type: integer }
+        shelfGroup: { type: string, enum: [SAME_DAY, SHORT, LONG], description: "How closely it is watched: same-day goods closed daily, short-life lots alerted the day before expiry, long-life only by reorder point" }
+        low: { type: boolean }
+        nextExpiry: { type: string, format: date, nullable: true }
+        openPurchaseOrder: { type: object, nullable: true }
+    Lot:
+      type: object
+      properties:
+        id: { type: integer }
+        ingredientId: { type: integer }
+        lotCode: { type: string }
+        quantityReceived: { type: number }
+        quantityRemaining: { type: number }
+        unitCost: { type: number }
+        expiryDate: { type: string, format: date }
+        status: { type: string, enum: [ACTIVE, DEPLETED, EXPIRED] }

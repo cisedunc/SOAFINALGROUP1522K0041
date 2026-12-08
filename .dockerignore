@@ -1,0 +1,12 @@
+node_modules
+.env
+.env.*
+.git
+frontend
+docs/diagrams
+monitoring
+tests
+scripts
+*.log
+*.rdb
+*.zip

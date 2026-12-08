@@ -1,0 +1,154 @@
+name: smart-canteen
+
+x-service: &service
+  build:
+    context: .
+  restart: unless-stopped
+  env_file:
+    - path: .env
+      required: false
+
+x-urls: &urls
+  ACCOUNT_URL: http://account-service:3001
+  MENU_URL: http://menu-service:3002
+  ORDER_URL: http://order-service:3003
+  NOTIFICATION_URL: http://notification-service:3004
+  INVENTORY_URL: http://inventory-service:3005
+  KITCHEN_URL: http://kitchen-service:3006
+  REPORT_URL: http://report-service:3007
+
+services:
+  # ---------- Infrastructure ----------
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      TZ: Asia/Ho_Chi_Minh                # the restaurant's business day
+    ports: ["5432:5432"]                 # exposed only so you can inspect the DBs during the demo
+    volumes:
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d inventory_db"]
+      interval: 3s
+      retries: 20
+
+  mailpit:                                # OFFLINE TESTING ONLY: docker compose --profile test up -d
+    image: axllent/mailpit:latest         # the demo stack sends real email through Gmail (see .env)
+    profiles: [test]
+    ports: ["8025:8025"]
+
+  # ---------- Microservices (each has its own database) ----------
+  account-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: account } }
+    environment:
+      PORT: 3001
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/account_db
+    depends_on: { postgres: { condition: service_healthy } }
+
+  menu-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: menu } }
+    environment:
+      <<: *urls
+      PORT: 3002
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/menu_db
+    depends_on: { postgres: { condition: service_healthy } }
+
+  order-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: order } }
+    environment:
+      <<: *urls
+      PORT: 3003
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/order_db
+    depends_on: { postgres: { condition: service_healthy } }
+
+  notification-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: notification } }
+    environment:
+      PORT: 3004
+
+  inventory-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: inventory } }
+    environment:
+      <<: *urls
+      PORT: 3005
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/inventory_db
+    depends_on: { postgres: { condition: service_healthy } }
+
+  kitchen-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: kitchen } }
+    environment:
+      <<: *urls
+      PORT: 3006
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/kitchen_db
+    depends_on: { postgres: { condition: service_healthy } }
+
+  report-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: report } }
+    environment:
+      <<: *urls
+      PORT: 3007
+
+  api-gateway:
+    <<: *service
+    build: { context: ., args: { SERVICE: gateway } }
+    environment:
+      <<: *urls
+      PORT: 8080
+    ports: ["8080:8080"]                  # the ONLY backend port exposed to the host
+    depends_on: [account-service, menu-service, order-service, inventory-service, kitchen-service, report-service]
+
+  # ---------- Web UI ----------
+  web:
+    build: ./frontend
+    ports: ["3000:80"]                    # http://localhost:3000 (nginx serves the app, proxies /api to the gateway)
+    depends_on: [api-gateway]
+    restart: unless-stopped
+
+  # ---------- Monitoring ----------
+  prometheus:                             # scrapes /metrics of every service every 5 s
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]                  # http://localhost:9090
+    restart: unless-stopped
+
+  grafana:                                # dashboard provisioned from monitoring/grafana
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/canteen.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3001:3000"]                  # http://localhost:3001  (admin / admin)
+    depends_on: [prometheus]
+    restart: unless-stopped
+
+  # ---------- Internet access (ngrok, required for the demo) ----------
+  # docker compose --profile public up -d   -> public HTTPS URL for the web app
+  # Needs NGROK_AUTHTOKEN in .env (free account at ngrok.com). The URL is shown at http://localhost:4040
+  ngrok:
+    image: ngrok/ngrok:latest
+    profiles: [public]
+    command: ["http", "web:80", "--log", "stdout"]
+    environment:
+      NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN:-}
+    ports: ["4040:4040"]
+    depends_on: [web]
+    restart: unless-stopped
+
+volumes:
+  pgdata:
