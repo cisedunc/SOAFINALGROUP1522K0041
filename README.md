@@ -20,7 +20,6 @@ trays in a shared canteen. Company, vendor and app names are deliberately left o
 | | |
 |---|---|
 | **Slides** | [docs/slides/BepTrua-SOA-Final-Slides.pdf](docs/slides/BepTrua-SOA-Final-Slides.pdf) |
-| **Demo video** | *coming soon* |
 | **API docs** | [docs/openapi.yaml](docs/openapi.yaml) (Swagger UI at http://localhost:8080/api/docs when running) |
 
 ## Problem → what the system does
